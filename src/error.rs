@@ -8,18 +8,22 @@ pub enum QuatError {
     InvalidAsciiDigit(u8),
     /// Requested symbol index exceeds capacity.
     IndexOutOfBounds { index: usize, len: usize },
-    /// Target EEPROM slice is too small to hold the packed quaternary stream.
+    /// Target or scratch slice is too small to hold the required packed bytes.
     BufferTooSmall { required_bytes: usize, available_bytes: usize },
-    /// Source or destination slice length does not match expected symbol count.
+    /// Source, destination, or command payload length is invalid.
     InvalidLength { expected: usize, actual: usize },
+    /// Symbol count exceeds u16::MAX protocol/header capacity.
+    QuatLengthOverflow { max_quats: usize, actual_quats: usize },
+    /// APDU command parameter (CLA, INS, P1, P2) is invalid or unsupported.
+    InvalidParameter,
     /// No active or writable wear-leveled slot is available.
     NoAvailableSlot,
-    /// Stored CRC-8 checksum does not match computed CRC-8.
-    CrcMismatch { expected: u8, actual: u8 },
-    /// Neither dual-bank commit slot has a valid header and CRC-8.
+    /// Stored checksum/integrity tag does not match computed value.
+    CrcMismatch { expected: u16, actual: u16 },
+    /// Both dual-bank slots lack valid headers or integrity tags.
     CorruptedBanks,
     /// Underlying EEPROM hardware driver returned an error.
     DeviceIoError,
-    /// APDU command header or payload is malformed or unsupported.
+    /// APDU command header or frame is malformed.
     InvalidApdu,
 }

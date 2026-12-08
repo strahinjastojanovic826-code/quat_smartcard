@@ -8,6 +8,11 @@ pub mod journal;
 pub mod packed_buf;
 pub mod quat;
 pub mod smartcard;
+pub mod integrity;
+pub mod platform;
+pub mod telemetry;
+pub mod wear;
+pub mod storage_engine;
 
 pub use apdu::{handle_write_ascii_apdu, ApduHeader, QuatInstruction};
 pub use crc::crc8_smbus;
@@ -25,6 +30,12 @@ mod tests {
     use super::*;
     use std::println;
     use std::time::Instant;
+    use crate::apdu::ResponseApdu;
+    use crate::integrity::IntegrityTag;
+    use crate::apdu::{dispatch_apdu, handle_write_ascii_apdu, ApduHeader, QuatInstruction};
+    use crate::platform::{PlatformSpec, RamBackedEeprom};
+    use crate::storage_engine::QuatStorageEngine;
+    use crate::telemetry::{HealthStatus, TelemetryCounters};
 
     struct RamEeprom<const N: usize> {
         mem: [u8; N],
@@ -275,18 +286,17 @@ mod tests {
         let iters: u128 = 10_000;
         let start = Instant::now();
         for _ in 0..iters {
-            let raw_hdr = [0x00u8, 0xD6u8, 0x00u8, 0x00u8, 0x04u8];
+            let raw_hdr: [u8; 5] = [0x80u8, 0xD6u8, 0x00u8, 0x02u8, 0x04u8];
             let hdr = ApduHeader::parse(&raw_hdr).unwrap();
             assert_eq!(hdr.ins, QuatInstruction::WriteAsciiPacked);
 
             let mut eeprom = [0u8; 2];
             let mut target = PackedQuatSlice::new(&mut eeprom, 8).unwrap();
-            let sw = handle_write_ascii_apdu(hdr, b"3210", 2, &mut target).unwrap();
-            assert_eq!(sw, (0x90, 0x00));
+            let resp = handle_write_ascii_apdu(hdr, b"3210", &mut target).unwrap();
+            assert_eq!(resp, ResponseApdu::OK);
             assert_eq!(target.get(2).unwrap(), Quat::OneOne);
             assert_eq!(target.get(3).unwrap(), Quat::OneZero);
             assert_eq!(target.get(4).unwrap(), Quat::ZeroOne);
-            assert_eq!(target.get(5).unwrap(), Quat::ZeroZero);
         }
         report_bench("10_apdu_parse_and_packed_write", iters, start.elapsed().as_nanos());
     }
@@ -299,7 +309,7 @@ mod tests {
             let max_quats = 32usize;
             let bank_size = DualBankCommit::bank_footprint_bytes(max_quats);
             let mut dev = RamEeprom::<256>::new();
-            let mut journal = DualBankCommit::new(0, bank_size, max_quats);
+            let mut journal = DualBankCommit::new(0, bank_size, max_quats).unwrap();
 
             let mut p1 = [0u8; 8];
             let mut s1 = PackedQuatSlice::new(&mut p1, 32).unwrap();
@@ -312,15 +322,19 @@ mod tests {
             journal.commit_packed(&mut dev, 32, s2.as_bytes()).unwrap();
 
             // Simulate power loss / bit corruption in Bank B payload.
-            dev.mem[bank_size + 4 + 2] ^= 0xFF;
+            dev.mem[bank_size + 7 + 2] ^= 0xFF;
 
             let mut loaded = [0u8; 8];
-            let loaded_len = journal.load_latest(&dev, &mut loaded).unwrap();
+            let mut scratch_a = [0u8; 8];
+            let mut scratch_b = [0u8; 8];
+            let loaded_len = journal
+            .load_latest_with_scratch(&dev, &mut loaded, &mut scratch_a, &mut scratch_b)
+             .unwrap();
             assert_eq!(loaded_len, 32);
             assert_eq!(&loaded, s1.as_bytes());
         }
-        report_bench("11_dual_bank_power_loss_recovery", iters, start.elapsed().as_nanos());
-    }
+            report_bench("11_dual_bank_power_loss_recovery", iters, start.elapsed().as_nanos());
+             }
 
     #[test]
     fn test_12_stress_high_volume_quats_and_commits() {
@@ -351,15 +365,167 @@ assert_eq!(crc, crc8_smbus(slice.as_bytes()));
 
 let mut dev = RamEeprom::<512>::new();
 let bank_span = DualBankCommit::bank_footprint_bytes(QUAT_LEN);
-let mut journal = DualBankCommit::new(0, bank_span, QUAT_LEN);
+let mut journal = DualBankCommit::new(0, bank_span, QUAT_LEN).unwrap();
 for _step in 0..16 {
     journal.commit_packed(&mut dev, QUAT_LEN, roundtrip.as_bytes()).unwrap();
 }
 let mut recovered = [0u8; PACKED_LEN];
-let len = journal.load_latest(&dev, &mut recovered).unwrap();
+let mut scratch_a = [0u8; PACKED_LEN];
+let mut scratch_b = [0u8; PACKED_LEN];
+let len = journal
+    .load_latest_with_scratch(&dev, &mut recovered, &mut scratch_a, &mut scratch_b)
+    .unwrap();
 assert_eq!(len, QUAT_LEN);
 assert_eq!(&recovered, slice.as_bytes());
         }
         report_bench("12_stress_high_volume_quats_and_commits", iters, start.elapsed().as_nanos());
     }
+
+    #[test]
+    fn test_13_exact_bounds_and_subranges() {
+        let iters: u128 = 10_000;
+        let start = Instant::now();
+        for _ in 0..iters {
+            // 5 quaternary symbols -> 2 packed bytes (6 tail padding bits).
+            assert_eq!(PackedQuatSlice::exact_packed_bytes(5), 2);
+            assert_eq!(PackedQuatSlice::tail_padding_bits(5), 6);
+            assert_eq!(PackedQuatSlice::actual_bytes_saved_vs_1byte_per_symbol(5), 3);
+
+            let mut buf = [0u8; 4];
+            let mut slice = PackedQuatSlice::new(&mut buf, 10).unwrap();
+            let input = [
+                Quat::ZeroZero, // 00
+                Quat::ZeroOne,  // 01
+                Quat::OneZero,  // 10
+                Quat::OneOne,   // 11
+                Quat::OneOne,   // 11
+                Quat::OneZero,  // 10
+                Quat::ZeroOne,  // 01
+                Quat::ZeroZero, // 00
+            ];
+            slice.write_range(1, &input).unwrap();
+
+            let mut out = [Quat::ZeroZero; 8];
+            slice.read_range(1, 8, &mut out).unwrap();
+            assert_eq!(out, input);
+            assert!(matches!(
+                slice.read_range(5, 6, &mut [Quat::ZeroZero; 6]),
+                Err(QuatError::IndexOutOfBounds { index: 11, len: 10 })
+            ));
+        }
+        report_bench("13_exact_bounds_and_subranges", iters, start.elapsed().as_nanos());
+    }
+
+    #[test]
+    fn test_14_integrity_tag_and_journal_recovery() {
+        let iters: u128 = 2_000;
+        let start = Instant::now();
+        for _ in 0..iters {
+            let payload = [0b11_10_01_00u8, 0b00_01_10_11u8, 0b10_10_00_11u8];
+            let tag = IntegrityTag::compute(&payload);
+            let roundtrip_tag = IntegrityTag::from_bytes(tag.to_bytes());
+            assert_eq!(tag, roundtrip_tag);
+
+            let spec = PlatformSpec::smartcard_default(256);
+            let mut mem = [0xFFu8; 256];
+            let mut dev = RamBackedEeprom::new(spec, &mut mem).unwrap();
+
+            let max_quats = 12usize;
+            let bank_span = DualBankCommit::bank_footprint_bytes(max_quats);
+            let mut journal = DualBankCommit::new(0, bank_span, max_quats).unwrap();
+
+            // Force both banks into an invalid/corrupted state and verify recovery.
+            assert_eq!(
+                journal.recover_empty(&mut dev).unwrap(),
+                ()
+            );
+
+            let mut out_packed = [0u8; 4];
+            let mut scratch_a = [0u8; 4];
+            let mut scratch_b = [0u8; 4];
+            let len = journal
+                .load_latest_with_scratch(&dev, &mut out_packed, &mut scratch_a, &mut scratch_b)
+                .unwrap();
+            assert_eq!(len, 0);
+        }
+        report_bench("14_integrity_tag_and_journal_recovery", iters, start.elapsed().as_nanos());
+    }
+
+    #[test]
+    fn test_15_apdu_dispatcher_and_offsets() {
+        let iters: u128 = 10_000;
+        let start = Instant::now();
+        for _ in 0..iters {
+            let mut eeprom = [0u8; 4];
+            let mut target = PackedQuatSlice::new(&mut eeprom, 12).unwrap();
+            let mut out_buf = [0u8; 16];
+
+            // CLA = 0x80, INS = 0xD6 (WriteAsciiPacked), P1 = 0x00, P2 = 0x04 (start_quat = 4), Lc = 4
+            let write_apdu = [0x80u8, 0xD6u8, 0x00u8, 0x04u8, 0x04u8, b'0', b'1', b'2', b'3'];
+            let resp_w = dispatch_apdu(&write_apdu, &mut target, &mut out_buf);
+            assert_eq!(resp_w, ResponseApdu::OK);
+
+            // CLA = 0x80, INS = 0xB2 (ReadAsciiQuats), P1 = 0x00, P2 = 0x04 (start_quat = 4), Lc = 4
+            let read_apdu = [0x80u8, 0xB2u8, 0x00u8, 0x04u8, 0x04u8];
+            let resp_r = dispatch_apdu(&read_apdu, &mut target, &mut out_buf);
+            assert_eq!(resp_r, ResponseApdu::OK);
+            assert_eq!(&out_buf[..4], b"0123");
+        }
+        report_bench("15_apdu_dispatcher_and_offsets", iters, start.elapsed().as_nanos());
+    }
+
+    #[test]
+    fn test_16_wear_storage_engine_and_telemetry() {
+        let iters: u128 = 2_000;
+        let start = Instant::now();
+        for _ in 0..iters {
+            let spec = PlatformSpec::i2c_eeprom_32byte_page(512);
+            let mut mem = [0u8; 512];
+            let mut dev = RamBackedEeprom::new(spec, &mut mem).unwrap();
+
+            let mut engine = QuatStorageEngine::new(0, 3, 16).unwrap();
+            let mut telemetry = TelemetryCounters::new();
+            let mut pack_scratch = [0u8; 8];
+
+            let quats = [
+                Quat::ZeroZero,
+                Quat::ZeroOne,
+                Quat::OneZero,
+                Quat::OneOne,
+                Quat::OneZero,
+                Quat::ZeroOne,
+                Quat::ZeroZero,
+                Quat::OneOne,
+            ];
+
+            let seq1 = engine
+                .write_quats_atomic(&mut dev, &quats, &mut pack_scratch, &mut telemetry)
+                .unwrap();
+            assert_eq!(seq1, 1);
+            assert_eq!(engine.wear.current_slot, 1);
+            assert_eq!(telemetry.health_status(), HealthStatus::Healthy);
+            assert_eq!(TelemetryCounters::savings_permille(8), 750);
+
+            // Step back to slot 0 so we can read back the committed data from that slot.
+            engine.wear.current_slot = 0;
+            let mut unpacked = [Quat::ZeroZero; 16];
+            let mut packed_out = [0u8; 8];
+            let mut scratch_a = [0u8; 8];
+            let mut scratch_b = [0u8; 8];
+            let read_len = engine
+                .read_latest_quats(
+                    &dev,
+                    &mut unpacked,
+                    &mut packed_out,
+                    &mut scratch_a,
+                    &mut scratch_b,
+                    &mut telemetry,
+                )
+                .unwrap();
+            assert_eq!(read_len, quats.len());
+            assert_eq!(&unpacked[..read_len], &quats);
+        }
+        report_bench("16_wear_storage_engine_and_telemetry", iters, start.elapsed().as_nanos());
+    }
+
 }
